@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BlueVoice Audio Spaces</title>
+  <script src="/socket.io/socket.io.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; padding: 20px; display: flex; justify-content: center; }
+    .container { max-width: 600px; width: 100%; }
+    h1 { color: #38bdf8; margin-bottom: 20px; text-align: center; }
+    .card { background: #1e293b; padding: 20px; border-radius: 12px; margin-bottom: 15px; border: 1px solid #334155; }
+    input, select, button { width: 100%; padding: 12px; margin-top: 8px; border-radius: 8px; border: none; outline: none; }
+    input, select { background: #0f172a; color: #fff; border: 1px solid #334155; }
+    button { background: #0284c7; color: white; font-weight: bold; cursor: pointer; transition: 0.2s; }
+    button:hover { background: #0369a1; }
+    .btn-danger { background: #e11d48; }
+    .btn-danger:hover { background: #be123c; }
+    .hidden { display: none; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 15px; margin: 20px 0; }
+    .avatar { background: #334155; padding: 15px; border-radius: 50%; text-align: center; width: 70px; height: 70px; display: flex; align-items: center; justify-content: center; margin: 0 auto; font-size: 24px; border: 2px solid #38bdf8; }
+    .chat-box { height: 150px; overflow-y: auto; background: #0f172a; padding: 10px; border-radius: 8px; margin-bottom: 10px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>BlueVoice</h1>
+
+    <!-- LOBBY VIEW -->
+    <div id="lobbyView">
+      <div class="card">
+        <h3>Create Audio Space</h3>
+        <input type="text" id="roomName" placeholder="Room Name">
+        <input type="text" id="roomLang" placeholder="Language (e.g. English)">
+        <button onclick="createRoom()">Create & Join</button>
+      </div>
+      <h3>Active Rooms</h3>
+      <div id="roomsList"></div>
+    </div>
+
+    <!-- ROOM VIEW -->
+    <div id="roomView" class="hidden">
+      <div class="card">
+        <h2 id="currentRoomTitle">Audio Room</h2>
+        <p id="currentRoomMeta" style="color: #94a3b8; font-size: 14px;"></p>
+        
+        <div id="speakersGrid" class="grid"></div>
+
+        <div style="display: flex; gap: 10px;">
+          <button id="muteBtn" onclick="toggleMute()">Mute Mic</button>
+          <button class="btn-danger" onclick="leaveRoom()">Leave Space</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Live Chat</h3>
+        <div id="chatBox" class="chat-box"></div>
+        <div style="display: flex; gap: 8px;">
+          <input type="text" id="chatInput" placeholder="Type a message...">
+          <button style="width: 80px;" onclick="sendMessage()">Send</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="audioContainer"></div>
+
+  <script>
+    const socket = io();
+    let localStream;
+    let currentRoomId = null;
+    let isMuted = false;
+    const peers = {};
+
+    // WebRTC Configuration using public STUN/TURN relays
+    const rtcConfig = {
+      iceServers: [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun.relay.metered.ca:80" },
+        {
+          urls: "turn:standard.relay.metered.ca:80",
+          username: "openrelayproject",
+          credential: "openrelayproject"
+        }
+      ]
+    };
+
+    socket.emit('join-lobby');
+
+    socket.on('rooms-list', (rooms) => {
+      const list = document.getElementById('roomsList');
+      list.innerHTML = rooms.length === 0 ? '<p style="color:#64748b; margin-top:10px;">No active rooms.</p>' : '';
+      rooms.forEach(r => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <strong>${r.name}</strong> (${r.language})
+          <p style="font-size: 12px; color: #94a3b8;">${r.participants.length} online</p>
+          <button style="margin-top:8px;" onclick="joinRoom('${r.id}')">Join Space</button>
+        `;
+        list.appendChild(card);
+      });
+    });
+
+    function createRoom() {
+      const name = document.getElementById('roomName').value || 'Audio Room';
+      const language = document.getElementById('roomLang').value || 'English';
+      socket.emit('create-room', { name, language });
+    }
+
+    socket.on('room-created', ({ roomId }) => joinRoom(roomId));
+
+    async function joinRoom(roomId) {
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (e) {
+        alert("Microphone permission required for WebRTC audio!");
+        return;
+      }
+
+      const username = prompt("Enter display name:") || "User";
+      currentRoomId = roomId;
+
+      document.getElementById('lobbyView').classList.add('hidden');
+      document.getElementById('roomView').classList.remove('hidden');
+
+      socket.emit('join-room', { roomId, username });
+    }
+
+    socket.on('room-data', (room) => {
+      document.getElementById('currentRoomTitle').innerText = room.name;
+      document.getElementById('currentRoomMeta').innerText = `Language: ${room.language}`;
+      updateGrid(room.participants);
+    });
+
+    socket.on('user-joined', async ({ userId, username }) => {
+      const pc = createPeerConnection(userId);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('offer', { target: userId, offer });
+    });
+
+    socket.on('offer', async ({ sender, offer }) => {
+      const pc = createPeerConnection(sender);
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit('answer', { target: sender, answer });
+    });
+
+    socket.on('answer', async ({ sender, answer }) => {
+      if (peers[sender]) await peers[sender].setRemoteDescription(new RTCSessionDescription(answer));
+    });
+
+    socket.on('ice-candidate', async ({ sender, candidate }) => {
+      if (peers[sender] && candidate) await peers[sender].addIceCandidate(new RTCIceCandidate(candidate));
+    });
+
+    socket.on('user-left', ({ userId }) => {
+      if (peers[userId]) {
+        peers[userId].close();
+        delete peers[userId];
+      }
+      document.getElementById(`audio-${userId}`)?.remove();
+      document.getElementById(`user-${userId}`)?.remove();
+    });
+
+    function createPeerConnection(targetId) {
+      const pc = new RTCPeerConnection(rtcConfig);
+      peers[targetId] = pc;
+
+      localStream.getAudioTracks().forEach(track => pc.addTrack(track, localStream));
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) socket.emit('ice-candidate', { target: targetId, candidate: e.candidate });
+      };
+
+      pc.ontrack = (e) => {
+        let audio = document.getElementById(`audio-${targetId}`);
+        if (!audio) {
+          audio = document.createElement('audio');
+          audio.id = `audio-${targetId}`;
+          audio.autoplay = true;
+          document.getElementById('audioContainer').appendChild(audio);
+        }
+        audio.srcObject = e.streams[0];
+      };
+
+      return pc;
+    }
+
+    function toggleMute() {
+      const track = localStream.getAudioTracks()[0];
+      isMuted = !isMuted;
+      track.enabled = !isMuted;
+      document.getElementById('muteBtn').innerText = isMuted ? "Unmute Mic" : "Mute Mic";
+    }
+
+    function leaveRoom() {
+      location.reload();
+    }
+
+    function updateGrid(participants) {
+      const grid = document.getElementById('speakersGrid');
+      grid.innerHTML = '';
+      participants.forEach(p => {
+        const div = document.createElement('div');
+        div.id = `user-${p.id}`;
+        div.innerHTML = `<div class="avatar">🎙️</div><p style="text-align:center; font-size:12px; margin-top:4px;">${p.name}</p>`;
+        grid.appendChild(div);
+      });
+    }
+
+    function sendMessage() {
+      const input = document.getElementById('chatInput');
+      if (input.value.trim() && currentRoomId) {
+        socket.emit('send-message', { roomId: currentRoomId, message: input.value });
+        input.value = '';
+      }
+    }
+
+    socket.on('receive-message', ({ sender, text, time }) => {
+      const box = document.getElementById('chatBox');
+      box.innerHTML += `<div><strong>${sender}</strong> <span style="font-size:10px; color:#64748b;">${time}</span>: ${text}</div>`;
+      box.scrollTop = box.scrollHeight;
+    });
+  </script>
+</body>
+</html>
